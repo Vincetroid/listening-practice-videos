@@ -3,11 +3,54 @@
 import { useEffect, useRef } from 'react';
 import styled from 'styled-components';
 
+declare global {
+  interface Window {
+    YT: {
+      Player: new (el: HTMLElement, opts: YTOptions) => YTPlayer;
+      PlayerState: { ENDED: number; PLAYING: number; PAUSED: number };
+    };
+    onYouTubeIframeAPIReady?: () => void;
+  }
+}
+
+interface YTPlayer {
+  seekTo(seconds: number, allowSeekAhead: boolean): void;
+  playVideo(): void;
+  pauseVideo(): void;
+  destroy(): void;
+  getCurrentTime(): number;
+}
+
+interface YTOptions {
+  videoId: string;
+  playerVars?: Record<string, number | string>;
+  events?: {
+    onReady?: (event: { target: YTPlayer }) => void;
+  };
+}
+
 interface VideoPlayerProps {
   videoId: string;
-  startTime: number;
+  startTime: number;    // integer seconds, used as URL hint
   endTime: number;
+  startTimeMs: number;  // used for precise seekTo
+  endTimeMs: number;    // used for precise polling stop
   onEnded?: () => void;
+}
+
+let ytApiPromise: Promise<void> | null = null;
+
+function loadYTApi(): Promise<void> {
+  if (ytApiPromise) return ytApiPromise;
+  ytApiPromise = new Promise(resolve => {
+    if (typeof window !== 'undefined' && window.YT?.Player) { resolve(); return; }
+    const prev = window.onYouTubeIframeAPIReady;
+    window.onYouTubeIframeAPIReady = () => { prev?.(); resolve(); };
+    const script = document.createElement('script');
+    script.src = 'https://www.youtube.com/iframe_api';
+    document.head.appendChild(script);
+  });
+  return ytApiPromise;
 }
 
 const Wrapper = styled.div`
@@ -20,36 +63,59 @@ const Wrapper = styled.div`
   box-shadow: 0 8px 32px rgba(0, 0, 0, 0.4);
 `;
 
-const IFrame = styled.iframe`
-  position: absolute;
-  inset: 0;
-  width: 100%;
-  height: 100%;
-  border: none;
-`;
-
-export default function VideoPlayer({ videoId, startTime, endTime, onEnded }: VideoPlayerProps) {
-  const playerRef = useRef<HTMLIFrameElement>(null);
-
-  const src = `https://www.youtube-nocookie.com/embed/${videoId}?start=${startTime}&end=${endTime}&autoplay=1&cc_load_policy=1&cc_lang_pref=en&hl=en&rel=0&modestbranding=1&enablejsapi=1`;
+export default function VideoPlayer({ videoId, startTime, startTimeMs, endTimeMs, onEnded }: VideoPlayerProps) {
+  const containerRef = useRef<HTMLDivElement>(null);
+  const playerRef = useRef<YTPlayer | null>(null);
 
   useEffect(() => {
-    const duration = (endTime - startTime) * 1000;
-    if (duration <= 0) return;
-    const timer = setTimeout(() => {
-      onEnded?.();
-    }, duration + 500);
-    return () => clearTimeout(timer);
-  }, [videoId, startTime, endTime, onEnded]);
+    let interval: ReturnType<typeof setInterval> | null = null;
+    let destroyed = false;
+
+    loadYTApi().then(() => {
+      if (destroyed || !containerRef.current) return;
+
+      const player = new window.YT.Player(containerRef.current, {
+        videoId,
+        playerVars: {
+          autoplay: 1,
+          start: startTime,
+          cc_load_policy: 0,
+          rel: 0,
+          modestbranding: 1,
+        },
+        events: {
+          onReady(event) {
+            if (destroyed) return;
+            event.target.seekTo(startTimeMs / 1000, true);
+            event.target.playVideo();
+            interval = setInterval(() => {
+              if (event.target.getCurrentTime() >= endTimeMs / 1000) {
+                event.target.pauseVideo();
+                clearInterval(interval!);
+                interval = null;
+                if (!destroyed) onEnded?.();
+              }
+            }, 50);
+          },
+        },
+      });
+
+      playerRef.current = player;
+    });
+
+    return () => {
+      destroyed = true;
+      if (interval) clearInterval(interval);
+      playerRef.current?.destroy();
+      playerRef.current = null;
+    };
+  }, [videoId, startTime, startTimeMs, endTimeMs, onEnded]);
 
   return (
     <Wrapper>
-      <IFrame
-        ref={playerRef}
-        src={src}
-        allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
-        allowFullScreen
-        title="YouTube video player"
+      <div
+        ref={containerRef}
+        style={{ position: 'absolute', inset: 0, width: '100%', height: '100%' }}
       />
     </Wrapper>
   );

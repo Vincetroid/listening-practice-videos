@@ -1,13 +1,18 @@
-import { NextResponse } from 'next/server';
-import { searchRandomVideo, getTranscriptSegment, VideoSegment } from '@/lib/youtube';
+import { NextRequest, NextResponse } from 'next/server';
+import { searchRandomVideo, getTranscriptSegment, VideoSegment, ClipDuration } from '@/lib/youtube';
 
 export const dynamic = 'force-dynamic';
 
-export async function GET() {
+export async function GET(req: NextRequest) {
   const apiKey = process.env.YOUTUBE_API_KEY;
   if (!apiKey) {
     return NextResponse.json({ error: 'YOUTUBE_API_KEY not configured' }, { status: 500 });
   }
+
+  const raw = req.nextUrl.searchParams.get('duration') ?? '5s';
+  const duration: ClipDuration = (['short-phrase', 'phrase', '3s', '5s'] as ClipDuration[]).includes(raw as ClipDuration)
+    ? (raw as ClipDuration)
+    : '5s';
 
   // Retry a few times in case a video has no transcript
   for (let attempt = 0; attempt < 5; attempt++) {
@@ -15,7 +20,7 @@ export async function GET() {
       const video = await searchRandomVideo(apiKey);
       if (!video) continue;
 
-      const segment = await getTranscriptSegment(video.id.videoId);
+      const segment = await getTranscriptSegment(video.id.videoId, duration);
       if (!segment) continue;
 
       const result: VideoSegment = {

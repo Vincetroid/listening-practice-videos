@@ -18,8 +18,10 @@ const SEARCH_QUERIES = [
 export interface VideoSegment {
   videoId: string;
   title: string;
-  startTime: number;
+  startTime: number;    // integer seconds, for display and URL hint
   endTime: number;
+  startTimeMs: number;  // raw ms from transcript, for precise IFrame API seek
+  endTimeMs: number;
   expectedText: string;
   thumbnail: string;
 }
@@ -56,7 +58,12 @@ export async function searchRandomVideo(apiKey: string): Promise<YouTubeSearchIt
   return items[Math.floor(Math.random() * items.length)];
 }
 
-export async function getTranscriptSegment(videoId: string): Promise<{ startTime: number; endTime: number; expectedText: string } | null> {
+export type ClipDuration = 'short-phrase' | 'phrase' | '3s' | '5s';
+
+export async function getTranscriptSegment(
+  videoId: string,
+  duration: ClipDuration = '5s',
+): Promise<{ startTime: number; endTime: number; startTimeMs: number; endTimeMs: number; expectedText: string } | null> {
   let transcript: TranscriptResponse[];
   try {
     transcript = await YoutubeTranscript.fetchTranscript(videoId, { lang: 'en' });
@@ -66,23 +73,32 @@ export async function getTranscriptSegment(videoId: string): Promise<{ startTime
 
   if (!transcript || transcript.length === 0) return null;
 
-  // Skip the first 30 seconds to avoid intros, pick a random window
   const minOffset = 30000;
   const eligible = transcript.filter(t => t.offset >= minOffset);
-  if (eligible.length < 3) return null;
+  if (eligible.length < 2) return null;
 
-  // Pick a random starting entry (not too close to the end)
   const maxStart = Math.max(0, eligible.length - 5);
   const startIdx = Math.floor(Math.random() * maxStart);
-
-  // Collect entries that span ~5 seconds from the start entry
   const startEntry = eligible[startIdx];
-  const targetEnd = startEntry.offset + 5000;
 
-  const window: TranscriptResponse[] = [];
-  for (let i = startIdx; i < eligible.length; i++) {
-    if (eligible[i].offset > targetEnd) break;
-    window.push(eligible[i]);
+  let window: TranscriptResponse[];
+
+  if (duration === 'short-phrase') {
+    // Find a single entry with at most 4 words and short duration
+    const shortEntry = eligible.slice(startIdx).find(e =>
+      e.text.trim().split(/\s+/).length <= 4 &&
+      (e.duration ?? 2000) <= 2500
+    );
+    window = shortEntry ? [shortEntry] : [startEntry];
+  } else if (duration === 'phrase') {
+    window = [startEntry];
+  } else {
+    const targetMs = duration === '3s' ? 3000 : 5000;
+    window = [];
+    for (let i = startIdx; i < eligible.length; i++) {
+      if (eligible[i].offset > startEntry.offset + targetMs) break;
+      window.push(eligible[i]);
+    }
   }
 
   if (window.length === 0) return null;
@@ -93,11 +109,23 @@ export async function getTranscriptSegment(videoId: string): Promise<{ startTime
     .replace(/\s+/g, ' ')
     .trim();
 
-  if (expectedText.split(' ').length < 3) return null;
+  if (expectedText.trim().length < 2) return null;
 
-  const startTime = Math.floor(startEntry.offset / 1000);
+  // bufferMs is only used for the integer-second hint (start/end URL params).
+  // The IFrame API uses startTimeMs/endTimeMs directly for sub-second precision.
+  const bufferMs = duration === 'short-phrase' ? 400 : 200;
+
+  const rawStart = window[0].offset;
+  const startTime = Math.max(0, Math.floor((rawStart - bufferMs) / 1000));
+
   const lastEntry = window[window.length - 1];
-  const endTime = Math.ceil((lastEntry.offset + (lastEntry.duration ?? 2000)) / 1000);
+  const endTime = Math.ceil((lastEntry.offset + (lastEntry.duration ?? 2000) + bufferMs) / 1000);
 
-  return { startTime, endTime, expectedText };
+  const startTimeMs = Math.max(0, rawStart);
+  let endTimeMs = lastEntry.offset + (lastEntry.duration ?? 2000);
+  if (duration === 'short-phrase') {
+    endTimeMs = Math.min(endTimeMs, startTimeMs + 3000);
+  }
+
+  return { startTime, endTime, startTimeMs, endTimeMs, expectedText };
 }
